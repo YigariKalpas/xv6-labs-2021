@@ -1,0 +1,16 @@
+#include "kernel/types.h"
+#include "kernel/stat.h"
+#include "user/user.h"
+
+int main(int argc,char *argv[]){
+	if(argc >= 2){
+		fprint(2,"Error command of ping-pong.\n");
+		exit(1);
+	}
+	int p1[2];
+	int p2[2];
+	char buf[1];
+
+	if(pipe(p1) < 0 || pipe(p2) <
+	exit(0);
+}

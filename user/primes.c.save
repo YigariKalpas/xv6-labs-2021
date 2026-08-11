@@ -1,0 +1,10 @@
+#include"kernel/"
+#include"kernel/"
+#include"user/"
+
+int main(int argc, char *argv[]){
+
+
+	exit(0);
+}
+
