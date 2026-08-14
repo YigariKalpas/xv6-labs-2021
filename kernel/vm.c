@@ -432,3 +432,36 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
     return -1;
   }
 }
+// 递归打印页表层级辅助函数
+void
+vmprint_level(pagetable_t pagetable, int level)
+{
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+    if(pte & PTE_V){
+      uint64 child_pa = PTE2PA(pte); // 将 PTE 转换为物理地址
+
+      // 根据当前层级（2, 1, 0）打印对应的缩进格式
+      if(level == 2){
+        printf("..%d: pte %p pa %p\n", i, pte, child_pa);
+      } else if(level == 1){
+        printf(".. ..%d: pte %p pa %p\n", i, pte, child_pa);
+      } else if(level == 0){
+        printf(".. .. ..%d: pte %p pa %p\n", i, pte, child_pa);
+      }
+
+      // 如果当前 PTE 不包含读/写/执行权限，说明它指向下一级子页表，进行递归调用
+      if((pte & (PTE_R | PTE_W | PTE_X)) == 0){
+        vmprint_level((pagetable_t)child_pa, level - 1);
+      }
+    }
+  }
+}
+
+// 主入口函数
+void
+vmprint(pagetable_t pagetable)
+{
+  printf("page table %p\n", pagetable);
+  vmprint_level(pagetable, 2); // 从最高层开始递归
+}
