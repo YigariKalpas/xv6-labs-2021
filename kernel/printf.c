@@ -49,6 +49,24 @@ printint(int xx, int base, int sign)
     consputc(buf[i]);
 }
 
+void
+backtrace(void)
+{
+  printf("backtrace:\n");
+
+  uint64 fp = r_fp();             // 获取当前函数的帧指针
+  uint64 top = PGROUNDUP(fp);     // 当前内核栈页面的上限虚拟地址
+  uint64 bottom = PGROUNDDOWN(fp);// 当前内核栈页面的下限虚拟地址
+
+  // 只要 fp 还在同一个内核栈页面范围内，就继续回溯
+  while (fp >= bottom && fp < top) {
+    uint64 ra = *(uint64*)(fp - 8);   // 读取上一层返回地址 ra
+    printf("%p\n", ra);               // 打印 16 进制物理/虚拟地址
+
+    fp = *(uint64*)(fp - 16);         // 移动到父函数的帧指针
+  }
+}
+
 static void
 printptr(uint64 x)
 {
@@ -121,6 +139,7 @@ panic(char *s)
   printf("panic: ");
   printf(s);
   printf("\n");
+  backtrace();
   panicked = 1; // freeze uart output from other CPUs
   for(;;)
     ;
