@@ -8,6 +8,37 @@
 #include "proc.h"
 
 uint64
+sys_sigalarm(void)
+{
+  int interval;
+  uint64 handler;
+
+  argint(0, &interval);
+  argaddr(1, &handler);
+
+  struct proc *p = myproc();
+  p->alarm_interval = interval;
+  p->alarm_handler = handler;
+  p->alarm_ticks = 0;
+  p->alarm_going = 0;
+
+  return 0;
+}
+
+uint64
+sys_sigreturn(void)
+{
+  struct proc *p = myproc();
+
+  // 全量恢复触发前的寄存器现场
+  *p->trapframe = *p->alarm_tf;
+  p->alarm_going = 0; // 重置执行状态，允许下一次触发
+
+  // 注意：返回 p->trapframe->a0 以防止系统调用的返回值覆盖原 a0 寄存器
+  return p->trapframe->a0;
+}
+
+uint64
 sys_exit(void)
 {
   int n;

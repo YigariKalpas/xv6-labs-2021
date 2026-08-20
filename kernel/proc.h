@@ -105,4 +105,9 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  int alarm_interval;          // 触发周期 (0 表示禁用)
+  uint64 alarm_handler;        // 用户态回调函数指针
+  int alarm_ticks;             // 当前已累计的时钟周期数
+  struct trapframe *alarm_tf;  // 用于备份触发前的 trapframe 上下文
+  int alarm_going;             // 防重入标志位 (1 表示回调函数正在执行)
 };

@@ -134,6 +134,17 @@ found:
     release(&p->lock);
     return 0;
   }
+  
+  if((p->alarm_tf = (struct trapframe *)kalloc()) == 0){
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  p->alarm_interval = 0;
+  p->alarm_handler = 0;
+  p->alarm_ticks = 0;
+  p->alarm_going = 0;
 
   // Set up new context to start executing at forkret,
   // which returns to user space.
@@ -150,6 +161,12 @@ found:
 static void
 freeproc(struct proc *p)
 {
+  if(p->alarm_tf)
+    kfree((void*)p->alarm_tf);
+  p->alarm_tf = 0;
+
+  if(p->trapframe)
+    kfree((void*)p->trapframe);
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;

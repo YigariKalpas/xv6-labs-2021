@@ -77,9 +77,24 @@ usertrap(void)
     exit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
-    yield();
+  // 在 usertrap() 中找到处理中断的逻辑分支：
+  if(which_dev == 2){
+    // 仅在开启报警且没有在运行 handler 时才响应
+    if(p->alarm_interval > 0 && !p->alarm_going){
+      p->alarm_ticks++;
+      if(p->alarm_ticks >= p->alarm_interval){
+        p->alarm_ticks = 0;
+        p->alarm_going = 1;
 
+        // 1. 备份当前的上下文
+        *p->alarm_tf = *p->trapframe;
+
+        // 2. 修改 epc，使得从内核返回用户态时直接跳转执行 alarm_handler
+        p->trapframe->epc = p->alarm_handler;
+      }
+    }
+    yield();
+  }
   usertrapret();
 }
 

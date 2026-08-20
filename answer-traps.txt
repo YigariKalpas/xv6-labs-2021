@@ -1,0 +1,6 @@
+1. Registers a0-a7 contain function arguments. Register a2 holds the value 13 in main's call to printf.
+2. The compiler completely inlined f and g into main. The expression f(8)+1 was evaluated at compile time to 12, so there are no call instructions to f or g.
+3. The printf function is located at address 0x628 (as defined in user/call.asm).
+4. The ra register holds 0x38, which is the address of the instruction immediately following the jalr to printf at 0x34.
+5. The output is "rld". On a big-endian system, i would need to be set to 0x726c6400 to produce the same output.
+6. "y=" will print whatever random garbage value is currently residing in register a2, because printf expects a s
