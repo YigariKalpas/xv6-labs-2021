@@ -303,22 +303,30 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
       panic("uvmcopy: pte should exist");
     if((*pte & PTE_V) == 0)
       panic("uvmcopy: page not present");
+
     pa = PTE2PA(*pte);
+    
+    // 如果是可写的，或者是已经标记为 COW 的页
+    if(*pte & PTE_W){
+      *pte &= ~PTE_W;   // 移除写权限
+      *pte |= PTE_COW;  // 打上 COW 标记
+    }
+
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
+
+    // 将父进程同一个物理页 pa 映射到子进程，不分配新内存
+    if(mappages(new, i, PGSIZE, pa, flags) != 0){
       goto err;
     }
+
+    // 增加该物理页的引用计数
+    incref((void*)pa);
   }
   return 0;
 
@@ -326,7 +334,6 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
 }
-
 // mark a PTE invalid for user access.
 // used by exec for the user stack guard page.
 void
@@ -350,6 +357,11 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 
   while(len > 0){
     va0 = PGROUNDDOWN(dstva);
+    pte_t *pte = walk(pagetable, va0, 0);
+    if(pte && (*pte & PTE_V) && (*pte & PTE_COW)){
+      if(cow_alloc(pagetable, va0) < 0)
+        return -1;
+    }
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0)
       return -1;
@@ -362,6 +374,43 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     src += n;
     dstva = va0 + PGSIZE;
   }
+  return 0;
+}
+
+// 处理 COW 缺页中断，分配真正的物理页
+int
+cow_alloc(pagetable_t pagetable, uint64 va)
+{
+  if(va >= MAXVA) return -1;
+
+  va = PGROUNDDOWN(va);
+  pte_t *pte = walk(pagetable, va, 0);
+  if(pte == 0) return -1;
+  if((*pte & PTE_V) == 0 || (*pte & PTE_U) == 0) return -1;
+
+  // 如果包含 PTE_COW 标记
+  if(*pte & PTE_COW){
+    uint64 pa = PTE2PA(*pte);
+
+    // 分配新物理页
+    char *mem = kalloc();
+    if(mem == 0) return -1; // 内存耗尽
+
+    // 复制原物理页内容
+    memmove(mem, (char*)pa, PGSIZE);
+
+    // 更新当前进程的 PTE
+    uint flags = PTE_FLAGS(*pte);
+    flags |= PTE_W;    // 恢复写权限
+    flags &= ~PTE_COW; // 清除 COW 标记
+
+    *pte = PA2PTE(mem) | flags;
+
+    // 递减原物理页引用计数
+    kfree((void*)pa);
+    return 0;
+  }
+
   return 0;
 }
 

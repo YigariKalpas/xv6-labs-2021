@@ -1,7 +1,3 @@
-// Physical memory allocator, for user processes,
-// kernel stacks, page-table pages,
-// and pipe buffers. Allocates whole 4096-byte pages.
-
 #include "types.h"
 #include "param.h"
 #include "memlayout.h"
@@ -9,10 +5,10 @@
 #include "riscv.h"
 #include "defs.h"
 
-void freerange(void *pa_start, void *pa_end);
+extern char end[];
 
-extern char end[]; // first address after kernel.
-                   // defined by kernel.ld.
+// 前置声明 freerange 函数
+void freerange(void *pa_start, void *pa_end);
 
 struct run {
   struct run *next;
@@ -23,9 +19,18 @@ struct {
   struct run *freelist;
 } kmem;
 
+// 物理内存最大页数 (PHYSTOP 0x88000000 - KERNBASE 0x80000000) / 4096 = 32768
+#define PA2INDEX(pa) (((uint64)(pa) - KERNBASE) / PGSIZE)
+
+struct {
+  struct spinlock lock;
+  int count[32768];
+} ref;
+
 void
 kinit()
 {
+  initlock(&ref.lock, "ref");
   initlock(&kmem.lock, "kmem");
   freerange(end, (void*)PHYSTOP);
 }
@@ -39,10 +44,16 @@ freerange(void *pa_start, void *pa_end)
     kfree(p);
 }
 
-// Free the page of physical memory pointed at by v,
-// which normally should have been returned by a
-// call to kalloc().  (The exception is when
-// initializing the allocator; see kinit above.)
+// 增加物理页引用计数
+void
+incref(void *pa)
+{
+  int idx = PA2INDEX(pa);
+  acquire(&ref.lock);
+  ref.count[idx]++;
+  release(&ref.lock);
+}
+
 void
 kfree(void *pa)
 {
@@ -51,20 +62,25 @@ kfree(void *pa)
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
 
-  // Fill with junk to catch dangling refs.
-  memset(pa, 1, PGSIZE);
+  int idx = PA2INDEX(pa);
+  acquire(&ref.lock);
+  if(ref.count[idx] > 0){
+    ref.count[idx]--;
+  }
+  int cnt = ref.count[idx];
+  release(&ref.lock);
 
-  r = (struct run*)pa;
-
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  // 只有当引用计数降至 0（或小于等于 0）时，才真正清空并放回空闲链表
+  if(cnt <= 0){
+    memset(pa, 1, PGSIZE);
+    r = (struct run*)pa;
+    acquire(&kmem.lock);
+    r->next = kmem.freelist;
+    kmem.freelist = r;
+    release(&kmem.lock);
+  }
 }
 
-// Allocate one 4096-byte page of physical memory.
-// Returns a pointer that the kernel can use.
-// Returns 0 if the memory cannot be allocated.
 void *
 kalloc(void)
 {
@@ -76,7 +92,12 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
-    memset((char*)r, 5, PGSIZE); // fill with junk
+  if(r){
+    memset((char*)r, 5, PGSIZE);
+    // 初始化分配时，引用计数设为 1
+    acquire(&ref.lock);
+    ref.count[PA2INDEX(r)] = 1;
+    release(&ref.lock);
+  }
   return (void*)r;
 }
