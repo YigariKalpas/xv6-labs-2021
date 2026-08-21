@@ -64,7 +64,7 @@ usertrap(void)
     // 15: Store Page Fault (COW 写缺页异常)
     // 13: Load Page Fault
     uint64 va = r_stval();
-    if(cow_alloc(p->pagetable, va) < 0){
+    if(va >= MAXVA || cow_alloc(p->pagetable, va) < 0){
       p->killed = 1;
     }
   } else {

@@ -357,17 +357,23 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 
   while(len > 0){
     va0 = PGROUNDDOWN(dstva);
-    pte_t *pte = walk(pagetable, va0, 0);
-    if(pte && (*pte & PTE_V) && (*pte & PTE_COW)){
-      if(cow_alloc(pagetable, va0) < 0)
-        return -1;
-    }
+
+    // 拦截越界虚拟地址，避免 walk(pagetable, va0, ...) 内部 panic
+    if(va0 >= MAXVA)
+      return -1;
+
+    // 处理 COW 页（如果是 COW 页则分配新物理页）
+    if(cow_alloc(pagetable, va0) < 0)
+      return -1;
+
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0)
       return -1;
+
     n = PGSIZE - (dstva - va0);
     if(n > len)
       n = len;
+    
     memmove((void *)(pa0 + (dstva - va0)), src, n);
 
     len -= n;
