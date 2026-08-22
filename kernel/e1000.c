@@ -95,26 +95,61 @@ e1000_init(uint32 *xregs)
 int
 e1000_transmit(struct mbuf *m)
 {
-  //
-  // Your code here.
-  //
-  // the mbuf contains an ethernet frame; program it into
-  // the TX descriptor ring so that the e1000 sends it. Stash
-  // a pointer so that it can be freed after sending.
-  //
-  
+  acquire(&e1000_lock);
+
+  // 1. 读取当前待发送的描述符索引（TDT: TX Descriptor Tail）
+  uint32 idx = regs[E1000_TDT];
+
+  // 2. 检查描述符是否仍在使用中（E1000_TXD_STAT_DD 标识硬件处理完毕）
+  if ((tx_ring[idx].status & E1000_TXD_STAT_DD) == 0) {
+    release(&e1000_lock);
+    return -1; // 环已满，发送失败
+  }
+
+  // 3. 释放上一轮在该位置发送完成的旧 mbuf
+  if (tx_mbufs[idx]) {
+    mbuffree(tx_mbufs[idx]);
+  }
+
+  // 4. 填充新的 mbuf 指针及发送描述符
+  tx_mbufs[idx] = m;
+  tx_ring[idx].addr = (uint64)m->head;
+  tx_ring[idx].length = m->len;
+  // 设置 RS (Report Status) 和 EOP (End of Packet) 标志
+  tx_ring[idx].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+
+  // 5. 更新 TDT 尾部指针，通知 E1000 硬件开始发送
+  regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+
+  release(&e1000_lock);
   return 0;
 }
 
 static void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
-  // Check for packets that have arrived from the e1000
-  // Create and deliver an mbuf for each packet (using net_rx()).
-  //
+  // 1. 获取下一个待处理的接收描述符索引 (RDT + 1)
+  uint32 idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+
+  // 2. 循环处理所有带有 E1000_RXD_STAT_DD (Ready) 标志的接收描述符
+  while (rx_ring[idx].status & E1000_RXD_STAT_DD) {
+    // 标记数据长度
+    rx_mbufs[idx]->len = rx_ring[idx].length;
+
+    // 将收到的数据包递交给上层网络协议栈
+    net_rx(rx_mbufs[idx]);
+
+    // 分配一个新的 mbuf 重新填补给该接收描述符，供下次接收使用
+    rx_mbufs[idx] = mbufalloc(0);
+    rx_ring[idx].addr = (uint64)rx_mbufs[idx]->head;
+    rx_ring[idx].status = 0; // 重置状态位
+
+    // 更新 RDT 寄存器
+    regs[E1000_RDT] = idx;
+
+    // 移动到下一个描述符
+    idx = (idx + 1) % RX_RING_SIZE;
+  }
 }
 
 void
