@@ -1,94 +1,173 @@
-// Buffer cache.
-//
-// The buffer cache is a linked list of buf structures holding
-// cached copies of disk block contents.  Caching disk blocks
-// in memory reduces the number of disk reads and also provides
-// a synchronization point for disk blocks used by multiple processes.
-//
-// Interface:
-// * To get a buffer for a particular disk block, call bread.
-// * After changing buffer data, call bwrite to write it to disk.
-// * When done with the buffer, call brelse.
-// * Do not use the buffer after calling brelse.
-// * Only one process at a time can use a buffer,
-//     so do not keep them longer than necessary.
-
-
 #include "types.h"
 #include "param.h"
 #include "spinlock.h"
 #include "sleeplock.h"
 #include "riscv.h"
-#include "defs.h"
 #include "fs.h"
 #include "buf.h"
+#include "defs.h"
+
+#define NBUCKET 13
+
+struct bucket {
+  struct spinlock lock;
+  struct buf head;
+};
 
 struct {
-  struct spinlock lock;
+  struct spinlock lock; // 全局锁，保护跨桶淘汰分配
+  struct bucket buckets[NBUCKET];
   struct buf buf[NBUF];
-
-  // Linked list of all buffers, through prev/next.
-  // Sorted by how recently the buffer was used.
-  // head.next is most recent, head.prev is least.
-  struct buf head;
 } bcache;
 
 void
 binit(void)
 {
   struct buf *b;
+  char lockname[16];
 
-  initlock(&bcache.lock, "bcache");
+  initlock(&bcache.lock, "bcache_global");
 
-  // Create linked list of buffers
-  bcache.head.prev = &bcache.head;
-  bcache.head.next = &bcache.head;
-  for(b = bcache.buf; b < bcache.buf+NBUF; b++){
-    b->next = bcache.head.next;
-    b->prev = &bcache.head;
+  for(int i = 0; i < NBUCKET; i++){
+    snprintf(lockname, sizeof(lockname), "bcache_%d", i);
+    initlock(&bcache.buckets[i].lock, lockname);
+
+    bcache.buckets[i].head.prev = &bcache.buckets[i].head;
+    bcache.buckets[i].head.next = &bcache.buckets[i].head;
+  }
+
+  for(int i = 0; i < NBUF; i++){
+    b = &bcache.buf[i];
     initsleeplock(&b->lock, "buffer");
-    bcache.head.next->prev = b;
-    bcache.head.next = b;
+    b->refcnt = 0;
+    b->ticks = 0;
+
+    int bid = i % NBUCKET;
+    b->next = bcache.buckets[bid].head.next;
+    b->prev = &bcache.buckets[bid].head;
+    bcache.buckets[bid].head.next->prev = b;
+    bcache.buckets[bid].head.next = b;
   }
 }
 
-// Look through buffer cache for block on device dev.
-// If not found, allocate a buffer.
-// In either case, return locked buffer.
 static struct buf*
 bget(uint dev, uint blockno)
 {
   struct buf *b;
+  int id = blockno % NBUCKET;
 
-  acquire(&bcache.lock);
-
-  // Is the block already cached?
-  for(b = bcache.head.next; b != &bcache.head; b = b->next){
+  // 1. Fast Path: 仅获取目标桶锁查找
+  acquire(&bcache.buckets[id].lock);
+  for(b = bcache.buckets[id].head.next; b != &bcache.buckets[id].head; b = b->next){
     if(b->dev == dev && b->blockno == blockno){
       b->refcnt++;
+      release(&bcache.buckets[id].lock);
+      acquiresleep(&b->lock);
+      return b;
+    }
+  }
+
+  // 2. Slow Path: 未命中，释放目标桶锁，获取全局锁与目标桶锁
+  release(&bcache.buckets[id].lock);
+
+  acquire(&bcache.lock);
+  acquire(&bcache.buckets[id].lock);
+
+  // 双重检查：防止在换锁间隙其他线程已加载该块
+  for(b = bcache.buckets[id].head.next; b != &bcache.buckets[id].head; b = b->next){
+    if(b->dev == dev && b->blockno == blockno){
+      b->refcnt++;
+      release(&bcache.buckets[id].lock);
       release(&bcache.lock);
       acquiresleep(&b->lock);
       return b;
     }
   }
 
-  // Not cached.
-  // Recycle the least recently used (LRU) unused buffer.
-  for(b = bcache.head.prev; b != &bcache.head; b = b->prev){
-    if(b->refcnt == 0) {
-      b->dev = dev;
-      b->blockno = blockno;
-      b->valid = 0;
-      b->refcnt = 1;
-      release(&bcache.lock);
-      acquiresleep(&b->lock);
-      return b;
+  // 3. 优先在当前桶查找空闲块 (LRU)
+  struct buf *best_b = 0;
+  for(b = bcache.buckets[id].head.next; b != &bcache.buckets[id].head; b = b->next){
+    if(b->refcnt == 0){
+      if(best_b == 0 || b->ticks < best_b->ticks){
+        best_b = b;
+      }
     }
   }
+
+  if(best_b){
+    best_b->dev = dev;
+    best_b->blockno = blockno;
+    best_b->valid = 0;
+    best_b->refcnt = 1;
+    release(&bcache.buckets[id].lock);
+    release(&bcache.lock);
+    acquiresleep(&best_b->lock);
+    return best_b;
+  }
+
+  // 4. 当前桶全满：跨桶窃取（持锁扫描，防止并发抢占）
+  int src_id = -1;
+  best_b = 0;
+
+  for(int i = 0; i < NBUCKET; i++){
+    if(i == id) continue;
+    acquire(&bcache.buckets[i].lock);
+
+    struct buf *candidate = 0;
+    for(b = bcache.buckets[i].head.next; b != &bcache.buckets[i].head; b = b->next){
+      if(b->refcnt == 0){
+        if(candidate == 0 || b->ticks < candidate->ticks){
+          candidate = b;
+        }
+      }
+    }
+
+    if(candidate){
+      if(best_b == 0 || candidate->ticks < best_b->ticks){
+        if(src_id != -1){
+          release(&bcache.buckets[src_id].lock); // 释放旧候选桶锁
+        }
+        best_b = candidate;
+        src_id = i;
+        // 关键：保持当前最佳候选桶 bcache.buckets[i].lock 不释放！
+      } else {
+        release(&bcache.buckets[i].lock);
+      }
+    } else {
+      release(&bcache.buckets[i].lock);
+    }
+  }
+
+  // 5. 跨桶窃取执行（此时 src_id 桶锁仍处于持有状态，绝对安全）
+  if(best_b && src_id != -1){
+    // 从原桶移出
+    best_b->prev->next = best_b->next;
+    best_b->next->prev = best_b->prev;
+    release(&bcache.buckets[src_id].lock);
+
+    // 插入到目标桶 id（此时依然持有 buckets[id].lock）
+    best_b->next = bcache.buckets[id].head.next;
+    best_b->prev = &bcache.buckets[id].head;
+    bcache.buckets[id].head.next->prev = best_b;
+    bcache.buckets[id].head.next = best_b;
+
+    best_b->dev = dev;
+    best_b->blockno = blockno;
+    best_b->valid = 0;
+    best_b->refcnt = 1;
+
+    release(&bcache.buckets[id].lock);
+    release(&bcache.lock);
+
+    acquiresleep(&best_b->lock);
+    return best_b;
+  }
+
+  release(&bcache.buckets[id].lock);
+  release(&bcache.lock);
   panic("bget: no buffers");
 }
 
-// Return a locked buf with the contents of the indicated block.
 struct buf*
 bread(uint dev, uint blockno)
 {
@@ -102,7 +181,6 @@ bread(uint dev, uint blockno)
   return b;
 }
 
-// Write b's contents to disk.  Must be locked.
 void
 bwrite(struct buf *b)
 {
@@ -111,8 +189,6 @@ bwrite(struct buf *b)
   virtio_disk_rw(b, 1);
 }
 
-// Release a locked buffer.
-// Move to the head of the most-recently-used list.
 void
 brelse(struct buf *b)
 {
@@ -121,33 +197,25 @@ brelse(struct buf *b)
 
   releasesleep(&b->lock);
 
-  acquire(&bcache.lock);
+  int id = b->blockno % NBUCKET;
+  acquire(&bcache.buckets[id].lock);
   b->refcnt--;
   if (b->refcnt == 0) {
-    // no one is waiting for it.
-    b->next->prev = b->prev;
-    b->prev->next = b->next;
-    b->next = bcache.head.next;
-    b->prev = &bcache.head;
-    bcache.head.next->prev = b;
-    bcache.head.next = b;
+    b->ticks = ticks;
   }
-  
-  release(&bcache.lock);
+  release(&bcache.buckets[id].lock);
 }
 
-void
-bpin(struct buf *b) {
-  acquire(&bcache.lock);
+void bpin(struct buf *b) {
+  int id = b->blockno % NBUCKET;
+  acquire(&bcache.buckets[id].lock);
   b->refcnt++;
-  release(&bcache.lock);
+  release(&bcache.buckets[id].lock);
 }
 
-void
-bunpin(struct buf *b) {
-  acquire(&bcache.lock);
+void bunpin(struct buf *b) {
+  int id = b->blockno % NBUCKET;
+  acquire(&bcache.buckets[id].lock);
   b->refcnt--;
-  release(&bcache.lock);
+  release(&bcache.buckets[id].lock);
 }
-
-
