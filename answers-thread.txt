@@ -1,0 +1,19 @@
+1. Why are there missing keys with 2 threads, but not with 1 thread?
+   Identify a sequence of events with 2 threads that can lead to a key being missing.
+
+Answer:
+With 1 thread, hash table insertions via put() execute sequentially without interference. With 2 threads, concurrent executions of put() that map to the same bucket result in a race condition during linked list insertion in insert().
+
+A sequence of events leading to a missing key:
+- Thread 1 and Thread 2 simultaneously attempt to put() keys that hash to the same bucket table[i] (suppose current head is node A).
+- Thread 1 reads table[i] (node A) as the next pointer for its new entry N1.
+- Before Thread 1 updates table[i], Thread 2 gets scheduled and also reads table[i] (node A) as the next pointer for its new entry N2.
+- Thread 1 assigns table[i] = N1 (N1 -> A).
+- Thread 2 assigns table[i] = N2 (N2 -> A), overwriting Thread 1's update.
+- Result: Entry N1 is unlinked and lost, causing a "missing key" during lookups.
+
+
+2. Why is there a speedup with 2 threads when using per-bucket locks?
+
+Answer:
+Per-bucket locks provide fine-grained concurrency control. Instead of locking the entire hash table with a single global lock, threads inserting keys into different buckets can acquire distinct locks and execute put() concurrently on multiple CPU cores without blocking each other.
