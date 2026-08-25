@@ -26,12 +26,11 @@ struct kmem {
 struct kmem kmem[NCPU];
 
 void
-kinit()
+kinit(void)
 {
-  char lockname[8];
   for(int i = 0; i < NCPU; i++){
-    snprintf(lockname, sizeof(lockname), "kmem_%d", i);
-    initlock(&kmem[i].lock, lockname);
+    // 直接传入 "kmem"
+    initlock(&kmem[i].lock, "kmem");
   }
   freerange(end, (void*)PHYSTOP);
 }

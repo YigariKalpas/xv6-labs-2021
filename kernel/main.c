@@ -19,23 +19,24 @@ main()
     printf("\n");
     printf("xv6 kernel is booting\n");
     printf("\n");
-    kinit();         // physical page allocator
-    kvminit();       // create kernel page table
-    kvminithart();   // turn on paging
-    procinit();      // process table
-    trapinit();      // trap vectors
-    trapinithart();  // install kernel trap vector
-    plicinit();      // set up interrupt controller
-    plicinithart();  // ask PLIC for device interrupts
-    binit();         // buffer cache
-    iinit();         // inode table
-    fileinit();      // file table
-    virtio_disk_init(); // emulated hard disk
+    
+    kinit();         printf("1. kinit ok\n");
+    kvminit();       printf("2. kvminit ok\n");
+    kvminithart();   printf("3. kvminithart ok\n");
+    procinit();      printf("4. procinit ok\n");
+    trapinit();      
+    trapinithart();  
+    plicinit();      
+    plicinithart();  printf("5. interrupts ok\n");
+    binit();         printf("6. binit ok\n");
+    iinit();         printf("7. iinit ok\n");
+    fileinit();      printf("8. fileinit ok\n");
+    virtio_disk_init(); printf("9. virtio_disk_init ok\n");
 #ifdef LAB_NET
     pci_init();
     sockinit();
-#endif    
-    userinit();      // first user process
+#endif
+    userinit();      printf("10. userinit ok\n");
 #ifdef KCSAN
     kcsaninit();
 #endif
@@ -51,5 +52,5 @@ main()
     plicinithart();   // ask PLIC for device interrupts
   }
 
-  scheduler();        
+  scheduler();
 }

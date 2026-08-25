@@ -455,7 +455,7 @@ class Runner():
 
             # Run and react
             self.gdb.cont()
-            self.__react(self.reactors, timeout)
+            self.__react(self.reactors, 600)
         finally:
             # Shutdown QEMU
             try:

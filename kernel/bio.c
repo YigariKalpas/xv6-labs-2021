@@ -15,7 +15,7 @@ struct bucket {
 };
 
 struct {
-  struct spinlock lock; // 全局锁，保护跨桶淘汰分配
+  struct spinlock lock; // 全局锁：保护跨桶分配过程
   struct bucket buckets[NBUCKET];
   struct buf buf[NBUF];
 } bcache;
@@ -24,13 +24,11 @@ void
 binit(void)
 {
   struct buf *b;
-  char lockname[16];
 
   initlock(&bcache.lock, "bcache_global");
 
   for(int i = 0; i < NBUCKET; i++){
-    snprintf(lockname, sizeof(lockname), "bcache_%d", i);
-    initlock(&bcache.buckets[i].lock, lockname);
+    initlock(&bcache.buckets[i].lock, "bcache_bucket");
 
     bcache.buckets[i].head.prev = &bcache.buckets[i].head;
     bcache.buckets[i].head.next = &bcache.buckets[i].head;
@@ -56,7 +54,7 @@ bget(uint dev, uint blockno)
   struct buf *b;
   int id = blockno % NBUCKET;
 
-  // 1. Fast Path: 仅获取目标桶锁查找
+  // 1. Fast Path
   acquire(&bcache.buckets[id].lock);
   for(b = bcache.buckets[id].head.next; b != &bcache.buckets[id].head; b = b->next){
     if(b->dev == dev && b->blockno == blockno){
@@ -67,13 +65,13 @@ bget(uint dev, uint blockno)
     }
   }
 
-  // 2. Slow Path: 未命中，释放目标桶锁，获取全局锁与目标桶锁
+  // 2. Slow Path
   release(&bcache.buckets[id].lock);
 
   acquire(&bcache.lock);
   acquire(&bcache.buckets[id].lock);
 
-  // 双重检查：防止在换锁间隙其他线程已加载该块
+  // Double Check：防止换锁间隙已被其他线程载入
   for(b = bcache.buckets[id].head.next; b != &bcache.buckets[id].head; b = b->next){
     if(b->dev == dev && b->blockno == blockno){
       b->refcnt++;
@@ -84,7 +82,7 @@ bget(uint dev, uint blockno)
     }
   }
 
-  // 3. 优先在当前桶查找空闲块 (LRU)
+  // 3. 在当前桶查找空闲块 (LRU)
   struct buf *best_b = 0;
   for(b = bcache.buckets[id].head.next; b != &bcache.buckets[id].head; b = b->next){
     if(b->refcnt == 0){
@@ -105,10 +103,9 @@ bget(uint dev, uint blockno)
     return best_b;
   }
 
-  // 4. 当前桶全满：跨桶窃取（持锁扫描，防止并发抢占）
+  // 4. 当前桶满，持锁扫描跨桶窃取
   int src_id = -1;
   best_b = 0;
-
   for(int i = 0; i < NBUCKET; i++){
     if(i == id) continue;
     acquire(&bcache.buckets[i].lock);
@@ -125,11 +122,10 @@ bget(uint dev, uint blockno)
     if(candidate){
       if(best_b == 0 || candidate->ticks < best_b->ticks){
         if(src_id != -1){
-          release(&bcache.buckets[src_id].lock); // 释放旧候选桶锁
+          release(&bcache.buckets[src_id].lock);
         }
         best_b = candidate;
         src_id = i;
-        // 关键：保持当前最佳候选桶 bcache.buckets[i].lock 不释放！
       } else {
         release(&bcache.buckets[i].lock);
       }
@@ -138,14 +134,12 @@ bget(uint dev, uint blockno)
     }
   }
 
-  // 5. 跨桶窃取执行（此时 src_id 桶锁仍处于持有状态，绝对安全）
+  // 5. 移出源桶并挂载到目标桶
   if(best_b && src_id != -1){
-    // 从原桶移出
     best_b->prev->next = best_b->next;
     best_b->next->prev = best_b->prev;
     release(&bcache.buckets[src_id].lock);
 
-    // 插入到目标桶 id（此时依然持有 buckets[id].lock）
     best_b->next = bcache.buckets[id].head.next;
     best_b->prev = &bcache.buckets[id].head;
     bcache.buckets[id].head.next->prev = best_b;
@@ -200,20 +194,22 @@ brelse(struct buf *b)
   int id = b->blockno % NBUCKET;
   acquire(&bcache.buckets[id].lock);
   b->refcnt--;
-  if (b->refcnt == 0) {
+  if(b->refcnt == 0){
     b->ticks = ticks;
   }
   release(&bcache.buckets[id].lock);
 }
 
-void bpin(struct buf *b) {
+void
+bpin(struct buf *b) {
   int id = b->blockno % NBUCKET;
   acquire(&bcache.buckets[id].lock);
   b->refcnt++;
   release(&bcache.buckets[id].lock);
 }
 
-void bunpin(struct buf *b) {
+void
+bunpin(struct buf *b) {
   int id = b->blockno % NBUCKET;
   acquire(&bcache.buckets[id].lock);
   b->refcnt--;

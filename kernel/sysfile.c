@@ -292,7 +292,8 @@ sys_open(void)
   struct inode *ip;
   int n;
 
-  if((n = argstr(0, path, MAXPATH)) < 0 || argint(1, &omode) < 0)
+  argint(1, &omode);
+  if((n = argstr(0, path, MAXPATH)) < 0)
     return -1;
 
   begin_op();
@@ -316,6 +317,36 @@ sys_open(void)
     }
   }
 
+  // 软链接解引用处理逻辑
+  if((omode & O_NOFOLLOW) == 0){
+    int depth = 0;
+    while(ip->type == T_SYMLINK){
+      if(depth >= 10){ // 防止死循环（环形链接或超长软链接链）
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
+      depth++;
+
+      char target[MAXPATH];
+      int len = readi(ip, 0, (uint64)target, 0, MAXPATH);
+      if(len < 0){
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
+      target[len] = '\0';
+
+      iunlockput(ip); // 释放当前软链接 inode 的锁与引用
+
+      if((ip = namei(target)) == 0){ // 查找链接指向的目标路径
+        end_op();
+        return -1;
+      }
+      ilock(ip); // 锁定新的目标文件 inode
+    }
+  }
+
   if(ip->type == T_DEVICE && (ip->major < 0 || ip->major >= NDEV)){
     iunlockput(ip);
     end_op();
@@ -330,6 +361,7 @@ sys_open(void)
     return -1;
   }
 
+  // 【核心修复】：必须区分设备文件 (FD_DEVICE) 与普通文件 (FD_INODE)
   if(ip->type == T_DEVICE){
     f->type = FD_DEVICE;
     f->major = ip->major;
@@ -337,6 +369,7 @@ sys_open(void)
     f->type = FD_INODE;
     f->off = 0;
   }
+
   f->ip = ip;
   f->readable = !(omode & O_WRONLY);
   f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
@@ -482,5 +515,36 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+uint64
+sys_symlink(void)
+{
+  char target[MAXPATH], path[MAXPATH];
+  struct inode *ip;
+
+  // 获取系统调用入参
+  if(argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+
+  // 创建一个类型为 T_SYMLINK 的 inode
+  ip = create(path, T_SYMLINK, 0, 0);
+  if(ip == 0){
+    end_op();
+    return -1;
+  }
+
+  // 将 target 字符串作为文件数据写入该 inode
+  if(writei(ip, 0, (uint64)target, 0, strlen(target)) != strlen(target)){
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+
+  iunlockput(ip);
+  end_op();
   return 0;
 }

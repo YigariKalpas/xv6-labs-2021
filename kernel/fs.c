@@ -374,12 +374,15 @@ iunlockput(struct inode *ip)
 
 // Return the disk block address of the nth block in inode ip.
 // If there is no such block, bmap allocates one.
+// Truncate inode (discard contents).
+
 static uint
 bmap(struct inode *ip, uint bn)
 {
   uint addr, *a;
   struct buf *bp;
 
+  // 1. 直接块 (Direct blocks: 0 ~ NDIRECT-1)
   if(bn < NDIRECT){
     if((addr = ip->addrs[bn]) == 0)
       ip->addrs[bn] = addr = balloc(ip->dev);
@@ -387,10 +390,12 @@ bmap(struct inode *ip, uint bn)
   }
   bn -= NDIRECT;
 
+  // 2. 一级间接块 (Single-indirect block)
   if(bn < NINDIRECT){
-    // Load indirect block, allocating if necessary.
+    // 如果一级间接索引表块不存在，先分配
     if((addr = ip->addrs[NDIRECT]) == 0)
       ip->addrs[NDIRECT] = addr = balloc(ip->dev);
+    
     bp = bread(ip->dev, addr);
     a = (uint*)bp->data;
     if((addr = a[bn]) == 0){
@@ -400,19 +405,59 @@ bmap(struct inode *ip, uint bn)
     brelse(bp);
     return addr;
   }
+  bn -= NINDIRECT;
+
+  // 3. 二级间接块 (Double-indirect block)
+  if(bn < NINDIRECT * NINDIRECT){
+    // 第一级：查找/分配二级索引的主表块 (addrs[NDIRECT + 1])
+    if((addr = ip->addrs[NDIRECT + 1]) == 0){
+      if((addr = balloc(ip->dev)) == 0)
+        return 0;
+      ip->addrs[NDIRECT + 1] = addr;
+    }
+
+    // 读取一级索引表，获取/分配二级索引表地址
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    int idx1 = bn / NINDIRECT;
+    if((addr = a[idx1]) == 0){
+      if((addr = balloc(ip->dev)) == 0){
+        brelse(bp);
+        return 0;
+      }
+      a[idx1] = addr;
+      log_write(bp);
+    }
+    brelse(bp); // 必须立即释放一级索引块缓存
+
+    // 读取二级索引表，获取/分配实际的数据块地址
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    int idx2 = bn % NINDIRECT;
+    if((addr = a[idx2]) == 0){
+      if((addr = balloc(ip->dev)) == 0){
+        brelse(bp);
+        return 0;
+      }
+      a[idx2] = addr;
+      log_write(bp);
+    }
+    brelse(bp); // 必须立即释放二级索引块缓存
+
+    return addr;
+  }
 
   panic("bmap: out of range");
 }
 
-// Truncate inode (discard contents).
-// Caller must hold ip->lock.
 void
 itrunc(struct inode *ip)
 {
   int i, j;
-  struct buf *bp;
-  uint *a;
+  struct buf *bp, *bp2;
+  uint *a, *a2;
 
+  // 1. 释放直接块
   for(i = 0; i < NDIRECT; i++){
     if(ip->addrs[i]){
       bfree(ip->dev, ip->addrs[i]);
@@ -420,6 +465,7 @@ itrunc(struct inode *ip)
     }
   }
 
+  // 2. 释放一级间接块
   if(ip->addrs[NDIRECT]){
     bp = bread(ip->dev, ip->addrs[NDIRECT]);
     a = (uint*)bp->data;
@@ -430,6 +476,27 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  // 3. 释放二级间接块 (重点：避免死锁和泄露)
+  if(ip->addrs[NDIRECT + 1]){
+    bp = bread(ip->dev, ip->addrs[NDIRECT + 1]);
+    a = (uint*)bp->data;
+    for(i = 0; i < NINDIRECT; i++){
+      if(a[i]){
+        bp2 = bread(ip->dev, a[i]);
+        a2 = (uint*)bp2->data;
+        for(j = 0; j < NINDIRECT; j++){
+          if(a2[j])
+            bfree(ip->dev, a2[j]);
+        }
+        brelse(bp2); // 及时释放二级表缓存
+        bfree(ip->dev, a[i]);
+      }
+    }
+    brelse(bp); // 及时释放一级表缓存
+    bfree(ip->dev, ip->addrs[NDIRECT + 1]);
+    ip->addrs[NDIRECT + 1] = 0;
   }
 
   ip->size = 0;
