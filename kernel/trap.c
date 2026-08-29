@@ -5,6 +5,10 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "fcntl.h"
 
 struct spinlock tickslock;
 uint ticks;
@@ -41,32 +45,68 @@ usertrap(void)
   if((r_sstatus() & SSTATUS_SPP) != 0)
     panic("usertrap: not from user mode");
 
-  // send interrupts and exceptions to kerneltrap(),
-  // since we're now in the kernel.
   w_stvec((uint64)kernelvec);
 
   struct proc *p = myproc();
-  
-  // save user program counter.
   p->trapframe->epc = r_sepc();
   
-  if(r_scause() == 8){
-    // system call
+  uint64 scause = r_scause();
 
+  if(scause == 8){
+    // 系统调用
     if(p->killed)
       exit(-1);
 
-    // sepc points to the ecall instruction,
-    // but we want to return to the next instruction.
     p->trapframe->epc += 4;
-
-    // an interrupt will change sstatus &c registers,
-    // so don't enable until done with those registers.
     intr_on();
-
     syscall();
   } else if((which_dev = devintr()) != 0){
-    // ok
+    // 硬件中断
+  } else if(scause == 13 || scause == 15){
+    // 【新增内容】：处理 mmap 的缺页异常 (13: Load Page Fault, 15: Store Page Fault)
+    uint64 va = r_stval(); // 获取引发缺页的虚拟地址
+
+    struct vma *v = 0;
+    // 1. 寻找包含该虚拟地址的 valid VMA
+    for(int i = 0; i < 16; i++){
+      if(p->vma[i].valid && va >= p->vma[i].addr && va < (p->vma[i].addr + p->vma[i].length)){
+        v = &p->vma[i];
+        break;
+      }
+    }
+
+    // 校验：若虚拟地址不在任何 VMA 中，或试图写入只读 VMA，判定为非法访问
+    if(v == 0 || (scause == 15 && !(v->prot & PROT_WRITE))){
+      p->killed = 1;
+    } else {
+      uint64 page_va = PGROUNDDOWN(va); // 计算引发缺页的页首物理对齐地址
+
+      // 2. 分配 1 页物理内存
+      char *mem = kalloc();
+      if(mem == 0){
+        p->killed = 1;
+      } else {
+        memset(mem, 0, PGSIZE);
+
+        // 3. 从文件读取对应偏移的数据填入物理页
+        ilock(v->f->ip);
+        uint64 offset = (page_va - v->addr) + v->offset;
+        readi(v->f->ip, 0, (uint64)mem, offset, PGSIZE);
+        iunlock(v->f->ip);
+
+        // 4. 根据 VMA 权限构建 PTE 标记位
+        int flags = PTE_U; // 必须赋予用户访问权限
+        if(v->prot & PROT_READ)  flags |= PTE_R;
+        if(v->prot & PROT_WRITE) flags |= PTE_W;
+        if(v->prot & PROT_EXEC)  flags |= PTE_X;
+
+        // 5. 建立虚拟地址到物理地址的映射关系
+        if(mappages(p->pagetable, page_va, PGSIZE, (uint64)mem, flags) != 0){
+          kfree(mem);
+          p->killed = 1;
+        }
+      }
+    }
   } else {
     printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
     printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
@@ -76,7 +116,6 @@ usertrap(void)
   if(p->killed)
     exit(-1);
 
-  // give up the CPU if this is a timer interrupt.
   if(which_dev == 2)
     yield();
 

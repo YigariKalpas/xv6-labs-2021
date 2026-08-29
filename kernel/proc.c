@@ -5,6 +5,10 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fs.h"        // 提供 struct inode 及 ilock/iunlock 定义
+#include "sleeplock.h" // file.h 所需的依赖
+#include "file.h"      // 解决 struct file 不完整类型错误
+#include "fcntl.h"     // 解决 MAP_SHARED 未定义错误
 
 struct cpu cpus[NCPU];
 
@@ -141,6 +145,16 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  for(int i = 0; i < 16; i++){
+    p->vma[i].valid = 0;
+    p->vma[i].addr = 0;
+    p->vma[i].length = 0;
+    p->vma[i].prot = 0;
+    p->vma[i].flags = 0;
+    p->vma[i].offset = 0;
+    p->vma[i].f = 0;
+  }
+
   return p;
 }
 
@@ -163,6 +177,12 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+
+  for(int i = 0; i < 16; i++){
+    p->vma[i].valid = 0;
+    p->vma[i].f = 0;
+  }
+
   p->state = UNUSED;
 }
 
@@ -303,6 +323,13 @@ fork(void)
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
+  for(i = 0; i < 16; i++){
+    if(p->vma[i].valid){
+      np->vma[i] = p->vma[i]; // 直接拷贝结构体元数据
+      filedup(p->vma[i].f);   // 必须调用 filedup 增加引用计数！
+    }
+  }
+
   pid = np->pid;
 
   release(&np->lock);
@@ -352,6 +379,63 @@ exit(int status)
       p->ofile[fd] = 0;
     }
   }
+
+  for(int i = 0; i < 16; i++){
+    if(p->vma[i].valid){
+      uint64 va_start = p->vma[i].addr;
+      uint64 va_end = p->vma[i].addr + p->vma[i].length;
+
+      // 逐页检查物理页绑定情况
+      for(uint64 va = va_start; va < va_end; va += PGSIZE){
+        pte_t *pte = walk(p->pagetable, va, 0);
+        
+        // 若该虚拟页已分配并映射了物理页
+        if(pte && (*pte & PTE_V)){
+          // 如果是共享映射 (MAP_SHARED) 且页被写入过 (PTE_D 为 1)
+          if((p->vma[i].flags & MAP_SHARED) && (*pte & PTE_D)){
+            ilock(p->vma[i].f->ip);
+            uint64 offset = (va - p->vma[i].addr) + p->vma[i].offset;
+            writei(p->vma[i].f->ip, 0, va, offset, PGSIZE);
+            iunlock(p->vma[i].f->ip);
+          }
+          // 取消页表映射并释放物理页 (do_free = 1)
+          uvmunmap(p->pagetable, va, 1, 1);
+        }
+      }
+
+      // 关闭底层文件并清理 VMA 标记
+      fileclose(p->vma[i].f);
+      p->vma[i].valid = 0;
+    }
+  }
+
+  for(int i = 0; i < 16; i++){
+  if(p->vma[i].valid){
+    // 借用 sys_munmap 的逻辑或手动写回并取消映射
+    for(uint64 va = p->vma[i].addr; va < p->vma[i].addr + p->vma[i].length; va += PGSIZE){
+      pte_t *pte = walk(p->pagetable, va, 0);
+      if(pte && (*pte & PTE_V)){
+        if((p->vma[i].flags & MAP_SHARED) && (*pte & PTE_D)){
+          uint64 offset = (va - p->vma[i].addr) + p->vma[i].offset;
+          uint count = PGSIZE;
+          if(offset < p->vma[i].f->ip->size){
+            if(offset + count > p->vma[i].f->ip->size)
+              count = p->vma[i].f->ip->size - offset;
+            begin_op();
+            ilock(p->vma[i].f->ip);
+            writei(p->vma[i].f->ip, 1, va, offset, count);
+            iunlock(p->vma[i].f->ip);
+            end_op();
+          }
+        }
+        uvmunmap(p->pagetable, va, 1, 1);
+      }
+    }
+    p->vma[i].valid = 0;
+    fileclose(p->vma[i].f);
+    p->vma[i].f = 0;
+  }
+}
 
   begin_op();
   iput(p->cwd);

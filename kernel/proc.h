@@ -18,6 +18,16 @@ struct context {
   uint64 s11;
 };
 
+struct vma {
+  int valid;          // 是否有效
+  uint64 addr;        // 映射起始虚拟地址
+  uint64 length;      // 映射长度
+  int prot;           // 读写权限 (PROT_READ, PROT_WRITE 等)
+  int flags;          // 映射标志 (MAP_SHARED, MAP_PRIVATE)
+  struct file *f;     // 映射的文件指针
+  uint64 offset;      // 文件偏移量
+};
+
 // Per-CPU state.
 struct cpu {
   struct proc *proc;          // The process running on this cpu, or null.
@@ -92,6 +102,8 @@ struct proc {
   int killed;                  // If non-zero, have been killed
   int xstate;                  // Exit status to be returned to parent's wait
   int pid;                     // Process ID
+
+  struct vma vma[16];   // 每个进程最多支持 16 个 VMA 映射区
 
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process

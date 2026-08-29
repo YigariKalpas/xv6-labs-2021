@@ -484,3 +484,140 @@ sys_pipe(void)
   }
   return 0;
 }
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int length, prot, flags, fd, offset;
+  struct file *f;
+
+  // 1. 获取并校验系统调用参数
+  if(argaddr(0, &addr) < 0 || argint(1, &length) < 0 ||
+     argint(2, &prot) < 0 || argint(3, &flags) < 0 ||
+     argfd(4, &fd, &f) < 0 || argint(5, &offset) < 0)
+    return -1;
+
+  if(length <= 0)
+    return -1;
+
+  // 权限检查：若为共享映射且带有写权限，底层文件必须可写
+  if((flags & MAP_SHARED) && (prot & PROT_WRITE) && !f->writable)
+    return -1;
+
+  struct proc *p = myproc();
+
+  // 2. 在进程的 VMA 数组中寻找未使用的空闲槽位
+  struct vma *v = 0;
+  for(int i = 0; i < 16; i++){
+    if(p->vma[i].valid == 0){
+      v = &p->vma[i];
+      break;
+    }
+  }
+  if(v == 0)
+    return -1; // VMA 槽位（16个）已满
+
+  // 3. 寻找未占用的虚拟地址空间（基地址从 0x40000000 开始向上增长）
+  uint64 va = 0x40000000;
+  for(int i = 0; i < 16; i++){
+    if(p->vma[i].valid){
+      uint64 vma_end = PGROUNDUP(p->vma[i].addr + p->vma[i].length);
+      if(vma_end > va){
+        va = vma_end;
+      }
+    }
+  }
+
+  // 4. 填充 VMA 结构体元数据
+  v->valid = 1;
+  v->addr = va;
+  v->length = length;
+  v->prot = prot;
+  v->flags = flags;
+  v->f = f;
+  v->offset = offset;
+
+  // 5. 递增底层文件对象的引用计数
+  filedup(f);
+
+  return va;
+}
+
+// sys_munmap
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int length;
+
+  // 1. 获取系统调用参数
+  if(argaddr(0, &addr) < 0 || argint(1, &length) < 0)
+    return -1;
+
+  if(length <= 0)
+    return -1;
+
+  struct proc *p = myproc();
+  struct vma *v = 0;
+
+  // 2. 查找对应的 VMA
+  for(int i = 0; i < 16; i++){
+    if(p->vma[i].valid && addr >= p->vma[i].addr && addr < (p->vma[i].addr + p->vma[i].length)){
+      v = &p->vma[i];
+      break;
+    }
+  }
+
+  if(v == 0)
+    return -1;
+
+  // 3. 逐页处理取消映射与脏页写回
+  for(uint64 va = addr; va < addr + length; va += PGSIZE){
+    pte_t *pte = walk(p->pagetable, va, 0);
+
+    // 如果页表项有效（已按需分配物理页）
+    if(pte && (*pte & PTE_V)){
+      // 若为 MAP_SHARED 且带有脏位 PTE_D，将修改内容写回磁盘文件
+      if((v->flags & MAP_SHARED) && (*pte & PTE_D)){
+        uint64 offset = (va - v->addr) + v->offset;
+        uint count = PGSIZE;
+
+        // 避免写越界：若写回地址超出文件总大小，按实际有效字节截断
+        if(offset < v->f->ip->size){
+          if(offset + count > v->f->ip->size)
+            count = v->f->ip->size - offset;
+
+          begin_op();
+          ilock(v->f->ip);
+          writei(v->f->ip, 1, va, offset, count);
+          iunlock(v->f->ip);
+          end_op();
+        }
+      }
+
+      // 解除页表映射并释放物理内存 (do_free = 1)
+      uvmunmap(p->pagetable, va, 1, 1);
+    }
+  }
+
+  // 4. 更新 VMA 范围与元数据
+  if(addr == v->addr){
+    // 从 VMA 头部取消映射
+    v->addr += length;
+    v->length -= length;
+    v->offset += length;
+  } else if(addr + length == v->addr + v->length){
+    // 从 VMA 尾部取消映射
+    v->length -= length;
+  }
+
+  // 5. 若整个 VMA 已完全取消映射，释放 VMA 槽位并递减文件引用计数
+  if(v->length == 0){
+    v->valid = 0;
+    fileclose(v->f);
+    v->f = 0;
+  }
+
+  return 0;
+}
